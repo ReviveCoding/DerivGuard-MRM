@@ -946,6 +946,181 @@ def _portfolio_rows(
     return rows
 
 
+def _study_surfaces(
+    partitions: dict[str, list[Path]], forwards: pd.DataFrame, cfg: EmpiricalConfig, profile: str
+) -> tuple[
+    dict[str, list[PreparedSurface]], dict[str, list[PreparedSurface]], list[dict[str, object]]
+]:
+    availability: list[dict[str, object]] = []
+    surfaces: dict[str, list[PreparedSurface]] = {name: [] for name in partitions}
+    for split, split_files in partitions.items():
+        for path in representative_files(split_files, cfg.representative_dates_per_split):
+            for settlement in ("PM", "AM"):
+                try:
+                    surfaces[split].append(
+                        prepare_surface(path, split, forwards, cfg, settlement_class=settlement)
+                    )
+                except ValueError as exc:
+                    availability.append(
+                        {
+                            "result_id": f"surface-{split}-{path.stem}-{settlement}",
+                            "status": "UNAVAILABLE",
+                            "reason": str(exc),
+                        }
+                    )
+
+    # Research and audit profiles evaluate every complete PM market date with
+    # a smaller per-date surface. Method selection remains confined to the
+    # representative DEV/VALIDATION surfaces above. This makes rolling
+    # stability and lightweight cross-sectional summaries cover all 127 dates
+    # without expanding the global-optimizer study by two orders of magnitude.
+    comparison_surfaces = {name: list(values) for name, values in surfaces.items()}
+    lightweight_config = replace(
+        cfg,
+        max_expiries=min(cfg.max_expiries, 2),
+        quotes_per_expiry=min(cfg.quotes_per_expiry, 6),
+    )
+    if profile in {"research", "audit"}:
+        for split, split_files in partitions.items():
+            existing_dates = {
+                surface.quote_date
+                for surface in comparison_surfaces[split]
+                if surface.settlement_class == "PM"
+            }
+            for path in split_files:
+                quote_date = path.stem.removesuffix("_options")
+                if quote_date in existing_dates:
+                    continue
+                try:
+                    comparison_surfaces[split].append(
+                        prepare_surface(
+                            path,
+                            split,
+                            forwards,
+                            lightweight_config,
+                            settlement_class="PM",
+                        )
+                    )
+                except ValueError as exc:
+                    availability.append(
+                        {
+                            "result_id": f"all-date-PM-{split}-{quote_date}",
+                            "status": "UNAVAILABLE",
+                            "reason": str(exc),
+                        }
+                    )
+
+    return surfaces, comparison_surfaces, availability
+
+
+def _external_curve_sensitivity(
+    surfaces: dict[str, list[PreparedSurface]], covariates: pd.DataFrame
+) -> list[dict[str, object]]:
+    curve_sensitivity_rows: list[dict[str, object]] = []
+    if not covariates.empty:
+        covariates_by_date = covariates.set_index("quote_date")
+        for split_surfaces in surfaces.values():
+            for surface in split_surfaces:
+                date = pd.Timestamp(surface.quote_date)
+                if date not in covariates_by_date.index:
+                    continue
+                public_row = covariates_by_date.loc[date]
+                if isinstance(public_row, pd.DataFrame):
+                    public_row = public_row.iloc[0]
+                external_prices = np.full_like(surface.data.market_price, np.nan)
+                reference_series: list[str] = []
+                for index, maturity in enumerate(surface.data.maturity):
+                    series = (
+                        "DGS1MO"
+                        if maturity <= 1.5 / 12.0
+                        else "DGS3MO"
+                        if maturity <= 4.5 / 12.0
+                        else "DGS6MO"
+                        if maturity <= 0.75
+                        else "DGS1"
+                    )
+                    reference_series.append(series)
+                    raw_external_yield = public_row.get(series)
+                    external_yield = (
+                        float(raw_external_yield)
+                        if raw_external_yield is not None and pd.notna(raw_external_yield)
+                        else np.nan
+                    )
+                    if not np.isfinite(external_yield):
+                        continue
+                    external_prices[index] = option_price(
+                        surface.data.spot[index],
+                        surface.data.strike[index],
+                        maturity,
+                        surface.data.market_iv[index],
+                        float(external_yield) / 100.0,
+                        surface.data.dividend_yield[index],
+                        cast(Literal["call", "put"], str(surface.data.option_type[index])),
+                    )
+                valid = np.flatnonzero(np.isfinite(external_prices))
+                if not valid.size:
+                    continue
+                implied_prices = np.asarray(
+                    [
+                        option_price(
+                            surface.data.spot[i],
+                            surface.data.strike[i],
+                            surface.data.maturity[i],
+                            surface.data.market_iv[i],
+                            surface.data.rate[i],
+                            surface.data.dividend_yield[i],
+                            cast(Literal["call", "put"], str(surface.data.option_type[i])),
+                        )
+                        for i in valid
+                    ],
+                    dtype=np.float64,
+                )
+                shift = external_prices[valid] - implied_prices
+                curve_sensitivity_rows.append(
+                    {
+                        "quote_date": surface.quote_date,
+                        "split": surface.split,
+                        "settlement_class": surface.settlement_class,
+                        "observations": int(valid.size),
+                        "external_series": ",".join(sorted(set(reference_series))),
+                        "mean_absolute_price_shift": float(np.mean(np.abs(shift))),
+                        "maximum_absolute_price_shift": float(np.max(np.abs(shift))),
+                        "rmse_price_shift": float(np.sqrt(np.mean(shift**2))),
+                        "interpretation": (
+                            "Treasury par-yield sensitivity; not a derivatives discount curve"
+                        ),
+                    }
+                )
+    return curve_sensitivity_rows
+
+
+def _write_raw_studies(
+    workspace: Path,
+    objective_frame: pd.DataFrame,
+    optimizer_frame: pd.DataFrame,
+    diagnostic_frame: pd.DataFrame,
+    comparison_frame: pd.DataFrame,
+    universe_diagnostics: pd.DataFrame,
+    curve_sensitivity_frame: pd.DataFrame,
+) -> None:
+    objective_frame.to_parquet(
+        workspace / "results/raw/calibration_objective_study.parquet", index=False
+    )
+    optimizer_frame.to_parquet(workspace / "results/raw/optimizer_study.parquet", index=False)
+    diagnostic_frame.to_parquet(
+        workspace / "results/raw/calibration_diagnostics.parquet", index=False
+    )
+    comparison_frame.to_parquet(
+        workspace / "results/raw/real_model_comparison.parquet", index=False
+    )
+    universe_diagnostics.to_parquet(
+        workspace / "results/raw/real_universe_diagnostics.parquet", index=False
+    )
+    curve_sensitivity_frame.to_parquet(
+        workspace / "results/raw/external_curve_sensitivity.parquet", index=False
+    )
+
+
 def run_empirical_program(
     profile: str = "research",
     *,
@@ -1017,139 +1192,10 @@ def run_empirical_program(
     partitions = chronological_split(files)
     forwards = _forward_lookup(workspace)
     universe_diagnostics = _universe_diagnostics(files)
-    availability: list[dict[str, object]] = []
-    surfaces: dict[str, list[PreparedSurface]] = {name: [] for name in partitions}
-    for split, split_files in partitions.items():
-        for path in representative_files(split_files, cfg.representative_dates_per_split):
-            for settlement in ("PM", "AM"):
-                try:
-                    surfaces[split].append(
-                        prepare_surface(path, split, forwards, cfg, settlement_class=settlement)
-                    )
-                except ValueError as exc:
-                    availability.append(
-                        {
-                            "result_id": f"surface-{split}-{path.stem}-{settlement}",
-                            "status": "UNAVAILABLE",
-                            "reason": str(exc),
-                        }
-                    )
-
-    # Research and audit profiles evaluate every complete PM market date with
-    # a smaller per-date surface. Method selection remains confined to the
-    # representative DEV/VALIDATION surfaces above. This makes rolling
-    # stability and lightweight cross-sectional summaries cover all 127 dates
-    # without expanding the global-optimizer study by two orders of magnitude.
-    comparison_surfaces = {name: list(values) for name, values in surfaces.items()}
-    lightweight_config = replace(
-        cfg,
-        max_expiries=min(cfg.max_expiries, 2),
-        quotes_per_expiry=min(cfg.quotes_per_expiry, 6),
+    surfaces, comparison_surfaces, availability = _study_surfaces(
+        partitions, forwards, cfg, profile
     )
-    if profile in {"research", "audit"}:
-        for split, split_files in partitions.items():
-            existing_dates = {
-                surface.quote_date
-                for surface in comparison_surfaces[split]
-                if surface.settlement_class == "PM"
-            }
-            for path in split_files:
-                quote_date = path.stem.removesuffix("_options")
-                if quote_date in existing_dates:
-                    continue
-                try:
-                    comparison_surfaces[split].append(
-                        prepare_surface(
-                            path,
-                            split,
-                            forwards,
-                            lightweight_config,
-                            settlement_class="PM",
-                        )
-                    )
-                except ValueError as exc:
-                    availability.append(
-                        {
-                            "result_id": f"all-date-PM-{split}-{quote_date}",
-                            "status": "UNAVAILABLE",
-                            "reason": str(exc),
-                        }
-                    )
-
-    curve_sensitivity_rows: list[dict[str, object]] = []
-    if not covariates.empty:
-        covariates_by_date = covariates.set_index("quote_date")
-        for split_surfaces in surfaces.values():
-            for surface in split_surfaces:
-                date = pd.Timestamp(surface.quote_date)
-                if date not in covariates_by_date.index:
-                    continue
-                public_row = covariates_by_date.loc[date]
-                if isinstance(public_row, pd.DataFrame):
-                    public_row = public_row.iloc[0]
-                external_prices = np.full_like(surface.data.market_price, np.nan)
-                reference_series: list[str] = []
-                for index, maturity in enumerate(surface.data.maturity):
-                    series = (
-                        "DGS1MO"
-                        if maturity <= 1.5 / 12.0
-                        else "DGS3MO"
-                        if maturity <= 4.5 / 12.0
-                        else "DGS6MO"
-                        if maturity <= 0.75
-                        else "DGS1"
-                    )
-                    reference_series.append(series)
-                    raw_external_yield = public_row.get(series)
-                    external_yield = (
-                        float(raw_external_yield)
-                        if raw_external_yield is not None and pd.notna(raw_external_yield)
-                        else np.nan
-                    )
-                    if not np.isfinite(external_yield):
-                        continue
-                    external_prices[index] = option_price(
-                        surface.data.spot[index],
-                        surface.data.strike[index],
-                        maturity,
-                        surface.data.market_iv[index],
-                        float(external_yield) / 100.0,
-                        surface.data.dividend_yield[index],
-                        cast(Literal["call", "put"], str(surface.data.option_type[index])),
-                    )
-                implied_prices = np.asarray(
-                    [
-                        option_price(
-                            surface.data.spot[i],
-                            surface.data.strike[i],
-                            surface.data.maturity[i],
-                            surface.data.market_iv[i],
-                            surface.data.rate[i],
-                            surface.data.dividend_yield[i],
-                            cast(Literal["call", "put"], str(surface.data.option_type[i])),
-                        )
-                        for i in range(surface.data.market_price.size)
-                    ],
-                    dtype=np.float64,
-                )
-                valid = np.isfinite(external_prices)
-                if np.any(valid):
-                    shift = external_prices[valid] - implied_prices[valid]
-                    curve_sensitivity_rows.append(
-                        {
-                            "quote_date": surface.quote_date,
-                            "split": surface.split,
-                            "settlement_class": surface.settlement_class,
-                            "observations": int(valid.sum()),
-                            "external_series": ",".join(sorted(set(reference_series))),
-                            "mean_absolute_price_shift": float(np.mean(np.abs(shift))),
-                            "maximum_absolute_price_shift": float(np.max(np.abs(shift))),
-                            "rmse_price_shift": float(np.sqrt(np.mean(shift**2))),
-                            "interpretation": (
-                                "Treasury par-yield sensitivity; not a derivatives discount curve"
-                            ),
-                        }
-                    )
+    curve_sensitivity_rows = _external_curve_sensitivity(surfaces, covariates)
     dev_pm = [surface for surface in surfaces["DEV"] if surface.settlement_class == "PM"]
     if not dev_pm:
         raise RuntimeError("no DEV PM surfaces could be prepared")
@@ -2117,21 +2163,14 @@ def run_empirical_program(
     (workspace / "results/aggregated").mkdir(parents=True, exist_ok=True)
     (workspace / "results/materiality").mkdir(parents=True, exist_ok=True)
     (workspace / "reports/tables").mkdir(parents=True, exist_ok=True)
-    objective_frame.to_parquet(
-        workspace / "results/raw/calibration_objective_study.parquet", index=False
-    )
-    optimizer_frame.to_parquet(workspace / "results/raw/optimizer_study.parquet", index=False)
-    diagnostic_frame.to_parquet(
-        workspace / "results/raw/calibration_diagnostics.parquet", index=False
-    )
-    comparison_frame.to_parquet(
-        workspace / "results/raw/real_model_comparison.parquet", index=False
-    )
-    universe_diagnostics.to_parquet(
-        workspace / "results/raw/real_universe_diagnostics.parquet", index=False
-    )
-    curve_sensitivity_frame.to_parquet(
-        workspace / "results/raw/external_curve_sensitivity.parquet", index=False
+    _write_raw_studies(
+        workspace,
+        objective_frame,
+        optimizer_frame,
+        diagnostic_frame,
+        comparison_frame,
+        universe_diagnostics,
+        curve_sensitivity_frame,
     )
     bootstrap_frame.to_parquet(
         workspace / "results/aggregated/bootstrap_calibration.parquet", index=False
