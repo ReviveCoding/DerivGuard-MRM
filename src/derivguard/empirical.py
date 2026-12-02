@@ -949,7 +949,10 @@ def _portfolio_rows(
 def _study_surfaces(
     partitions: dict[str, list[Path]], forwards: pd.DataFrame, cfg: EmpiricalConfig, profile: str
 ) -> tuple[
-    dict[str, list[PreparedSurface]], dict[str, list[PreparedSurface]], list[dict[str, object]]
+    dict[str, list[PreparedSurface]],
+    dict[str, list[PreparedSurface]],
+    list[dict[str, object]],
+    EmpiricalConfig,
 ]:
     availability: list[dict[str, object]] = []
     surfaces: dict[str, list[PreparedSurface]] = {name: [] for name in partitions}
@@ -1010,7 +1013,7 @@ def _study_surfaces(
                         }
                     )
 
-    return surfaces, comparison_surfaces, availability
+    return surfaces, comparison_surfaces, availability, lightweight_config
 
 
 def _external_curve_sensitivity(
@@ -1192,7 +1195,7 @@ def run_empirical_program(
     partitions = chronological_split(files)
     forwards = _forward_lookup(workspace)
     universe_diagnostics = _universe_diagnostics(files)
-    surfaces, comparison_surfaces, availability = _study_surfaces(
+    surfaces, comparison_surfaces, availability, lightweight_config = _study_surfaces(
         partitions, forwards, cfg, profile
     )
     curve_sensitivity_rows = _external_curve_sensitivity(surfaces, covariates)
