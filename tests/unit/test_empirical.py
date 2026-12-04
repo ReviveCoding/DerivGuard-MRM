@@ -135,3 +135,44 @@ def test_calibration_checkpoint_roundtrip() -> None:
     )
     restored = _calibration_from_payload(_calibration_payload(original))
     assert restored == original
+
+
+def test_representative_date_reads_quotes_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from derivguard import empirical
+
+    calls: list[Path] = []
+    quotes = pd.DataFrame({"settlement_class": ["PM"]})
+    expected = _small_surface()
+
+    def read(path: Path) -> pd.DataFrame:
+        calls.append(path)
+        return quotes
+
+    def build(
+        frame: pd.DataFrame,
+        path: Path,
+        split: str,
+        forwards: pd.DataFrame,
+        config: EmpiricalConfig,
+        settlement_class: str,
+    ) -> PreparedSurface:
+        assert frame is quotes
+        if settlement_class == "AM":
+            raise ValueError("no AM rows")
+        return expected
+
+    path = Path("test_options.parquet")
+    monkeypatch.setattr(empirical, "_read_surface_quotes", read)
+    monkeypatch.setattr(empirical, "_surface_from_quotes", build)
+    surfaces, comparison, missing, _ = empirical._study_surfaces(
+        {"DEV": [path]}, pd.DataFrame(), EmpiricalConfig(), "test"
+    )
+    assert calls == [path]
+    assert surfaces["DEV"] == comparison["DEV"] == [expected]
+    assert missing == [
+        {
+            "result_id": "surface-DEV-test_options-AM",
+            "status": "UNAVAILABLE",
+            "reason": "no AM rows",
+        }
+    ]

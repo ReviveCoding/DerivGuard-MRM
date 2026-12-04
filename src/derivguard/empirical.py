@@ -392,6 +392,12 @@ def prepare_surface(
     source but are unavailable for this calibration surface.
     """
 
+    return _surface_from_quotes(
+        _read_surface_quotes(path), path, split, forwards, config, settlement_class
+    )
+
+
+def _read_surface_quotes(path: Path) -> pd.DataFrame:
     columns = [
         "source_row_id",
         "contract",
@@ -409,7 +415,17 @@ def prepare_surface(
         "iv",
         "vega",
     ]
-    frame = pd.read_parquet(path, columns=columns)
+    return pd.read_parquet(path, columns=columns)
+
+
+def _surface_from_quotes(
+    frame: pd.DataFrame,
+    path: Path,
+    split: str,
+    forwards: pd.DataFrame,
+    config: EmpiricalConfig,
+    settlement_class: str,
+) -> PreparedSurface:
     frame = frame[
         (frame["inclusion_status"] == "INCLUDED") & (frame["settlement_class"] == settlement_class)
     ].copy()
@@ -958,10 +974,22 @@ def _study_surfaces(
     surfaces: dict[str, list[PreparedSurface]] = {name: [] for name in partitions}
     for split, split_files in partitions.items():
         for path in representative_files(split_files, cfg.representative_dates_per_split):
+            try:
+                quotes = _read_surface_quotes(path)
+            except ValueError as exc:
+                for settlement in ("PM", "AM"):
+                    availability.append(
+                        {
+                            "result_id": f"surface-{split}-{path.stem}-{settlement}",
+                            "status": "UNAVAILABLE",
+                            "reason": str(exc),
+                        }
+                    )
+                continue
             for settlement in ("PM", "AM"):
                 try:
                     surfaces[split].append(
-                        prepare_surface(path, split, forwards, cfg, settlement_class=settlement)
+                        _surface_from_quotes(quotes, path, split, forwards, cfg, settlement)
                     )
                 except ValueError as exc:
                     availability.append(
@@ -971,6 +999,7 @@ def _study_surfaces(
                             "reason": str(exc),
                         }
                     )
+            del quotes
 
     # Research and audit profiles evaluate every complete PM market date with
     # a smaller per-date surface. Method selection remains confined to the
