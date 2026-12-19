@@ -1153,6 +1153,39 @@ def _write_raw_studies(
     )
 
 
+def _multistart_diagnostics(
+    multistart_results: Sequence[CalibrationResult], quote_date: str
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Return parameter diagnostics or the recorded failure for insufficient fits."""
+    diagnostic_rows: list[dict[str, object]] = []
+    availability: list[dict[str, object]] = []
+    successful_multistarts = [result for result in multistart_results if result.success]
+    if len(successful_multistarts) >= 2:
+        ident = identifiability_diagnostics(successful_multistarts)
+        for name, dispersion in zip(PARAMETER_NAMES, ident.parameter_dispersion, strict=True):
+            diagnostic_rows.append(
+                {
+                    "diagnostic_id": f"MULTISTART_{name}",
+                    "quote_date": quote_date,
+                    "split": "DEV",
+                    "study": "identifiability",
+                    "parameter": name,
+                    "dispersion": dispersion,
+                    "successful_solutions": ident.successful_solutions,
+                    "covariance_condition_number": ident.condition_number,
+                }
+            )
+    else:
+        availability.append(
+            {
+                "result_id": "multiple_start_identifiability",
+                "status": "FAILED",
+                "reason": "fewer than two successful bounded local solutions",
+            }
+        )
+    return diagnostic_rows, availability
+
+
 def run_empirical_program(
     profile: str = "research",
     *,
@@ -1407,30 +1440,11 @@ def run_empirical_program(
         )
         for i in range(cfg.multistarts)
     ]
-    successful_multistarts = [result for result in multistart_results if result.success]
-    if len(successful_multistarts) >= 2:
-        ident = identifiability_diagnostics(successful_multistarts)
-        for name, dispersion in zip(PARAMETER_NAMES, ident.parameter_dispersion, strict=True):
-            diagnostic_rows.append(
-                {
-                    "diagnostic_id": f"MULTISTART_{name}",
-                    "quote_date": selection_surface.quote_date,
-                    "split": "DEV",
-                    "study": "identifiability",
-                    "parameter": name,
-                    "dispersion": dispersion,
-                    "successful_solutions": ident.successful_solutions,
-                    "covariance_condition_number": ident.condition_number,
-                }
-            )
-    else:
-        availability.append(
-            {
-                "result_id": "multiple_start_identifiability",
-                "status": "FAILED",
-                "reason": "fewer than two successful bounded local solutions",
-            }
-        )
+    multistart_rows, multistart_failures = _multistart_diagnostics(
+        multistart_results, selection_surface.quote_date
+    )
+    diagnostic_rows.extend(multistart_rows)
+    availability.extend(multistart_failures)
 
     objective_function = lambda vector: heston_objective(  # noqa: E731
         vector,
