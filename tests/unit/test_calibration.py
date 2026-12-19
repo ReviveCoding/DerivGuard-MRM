@@ -195,3 +195,13 @@ def test_multistart_prefers_converged_solution_over_lower_unconverged_objective(
     assert result.success is True
     assert result.objective_value == pytest.approx(0.02)
     assert result.start_index == 1
+
+
+def test_multistart_failure_is_recorded_without_parameter_estimates() -> None:
+    from derivguard.empirical import _multistart_diagnostics
+
+    rows, failures = _multistart_diagnostics([], "2025-01-02")
+    assert not rows
+    assert len(failures) == 1
+    assert failures[0]["result_id"] == "multiple_start_identifiability"
+    assert failures[0]["status"] == "FAILED"
